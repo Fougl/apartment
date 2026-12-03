@@ -1,0 +1,15 @@
+# SAM build + deploy artifacts
+.aws-sam/
+packaged.yaml
+
+# Vendored Linux wheels (regenerate with scripts/build-layer.ps1)
+layers/common/python/
+
+# Local secrets - never commit these
+*.pem
+parameters.local.json
+parameters.local.txt
+
+# Python
+__pycache__/
+*.pyc

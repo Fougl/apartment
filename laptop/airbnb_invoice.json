@@ -1,0 +1,9 @@
+{
+  "tax_documents_url": "https://www.airbnb.com/account-settings/taxes/tax-documents/",
+  "login_url": "https://www.airbnb.com/login",
+  "profile_dir": "%LOCALAPPDATA%\\apartment\\airbnb-chrome",
+  "chrome_exe": "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe",
+  "file_name": "AIRBNB {month:02d} {year}.pdf",
+  "months_back": 2,
+  "window_position": "-2400,-2400"
+}

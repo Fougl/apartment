@@ -1,0 +1,496 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Apartment automation - serverless port of smoobu_data_new.py and checkinscan_data.py.
+  Smoobu + CheckinScan webhooks trigger reservation handling; EventBridge schedules
+  drive the time-based automation (Nuki PINs, Cebelca invoices, check-in detection,
+  cleaning checks, eTurizem reporting). All API tokens live in Secrets Manager.
+
+# ---------------------------------------------------------------------------
+# Parameters - supplied at deploy time (sam deploy --guided stores them).
+# The sensitive ones are NoEcho so they never show up in the console/logs.
+# ---------------------------------------------------------------------------
+Parameters:
+  SmoobuApiKey:
+    Type: String
+    NoEcho: true
+    Description: Smoobu Api-Key (Settings -> For developers).
+  CheckinscanDeveloperUuid:
+    Type: String
+    NoEcho: true
+    Description: CheckinScan X-DEVELOPER-UUID header value.
+  CheckinscanApiKey:
+    Type: String
+    NoEcho: true
+    Description: CheckinScan X-API-KEY header value.
+  NukiToken:
+    Type: String
+    NoEcho: true
+    Description: Nuki Web API token WITHOUT the "Bearer " prefix.
+  CebelcaToken:
+    Type: String
+    NoEcho: true
+    Description: Cebelca API token (used as basic-auth username, password "x").
+  SmsRecipients:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: >
+      Comma-separated E.164 phone numbers for SMS alerts via AWS SNS, e.g.
+      "+38640000001,+38640000002". Sent straight to the carrier - no per-number
+      activation needed.
+  EturizemUsername:
+    Type: String
+    NoEcho: true
+    Description: AJPES eTurizem username.
+  EturizemPassword:
+    Type: String
+    NoEcho: true
+    Description: AJPES eTurizem password.
+  EturizemIdNo:
+    Type: String
+    Description: AJPES eTurizem idNO (object id) used in the knjigaGostov row.
+  EturizemZstStart:
+    Type: Number
+    Default: '53'
+    Description: >
+      Starting value for the eTurizem "zst" sequence counter. The old SQLite code
+      used rowid+52, so the first new report was 53. Set to (last used zst + 1).
+  NukiDoorSmartlockId:
+    Type: String
+    Description: Nuki smartlock id of the apartment door (PINs + logs).
+  NukiCmSmartlockId:
+    Type: String
+    Description: Nuki smartlock id of the Opener/CM device toggled on check-in.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    MemorySize: 256
+    Timeout: 60
+    Architectures: [x86_64]
+    Layers:
+      - !Ref CommonLayer
+    Environment:
+      Variables:
+        CONFIG_SECRET_ARN: !Ref ConfigSecret
+        RESERVATIONS_TABLE: !Ref ReservationsTable
+        GUESTS_TABLE: !Ref GuestsTable
+        COUNTERS_TABLE: !Ref CountersTable
+        INVOICE_BUCKET: !Ref InvoiceBucket
+        NUKI_DOOR_SMARTLOCK_ID: !Ref NukiDoorSmartlockId
+        NUKI_CM_SMARTLOCK_ID: !Ref NukiCmSmartlockId
+        ETURIZEM_IDNO: !Ref EturizemIdNo
+        ETURIZEM_ZST_START: !Ref EturizemZstStart
+        LOG_LEVEL: INFO
+
+Resources:
+
+  # -------------------------------------------------------------------------
+  # Secrets - one JSON blob with every token. webhook_secret is auto-generated.
+  # The eTurizem client cert + key are added post-deploy (see scripts/).
+  # -------------------------------------------------------------------------
+  ConfigSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: apartment/config
+      Description: All third-party API tokens for the apartment automation.
+      GenerateSecretString:
+        SecretStringTemplate: !Sub |
+          {
+            "smoobu_api_key": "${SmoobuApiKey}",
+            "checkinscan_developer_uuid": "${CheckinscanDeveloperUuid}",
+            "checkinscan_api_key": "${CheckinscanApiKey}",
+            "nuki_token": "${NukiToken}",
+            "cebelca_token": "${CebelcaToken}",
+            "eturizem_username": "${EturizemUsername}",
+            "eturizem_password": "${EturizemPassword}",
+            "eturizem_cert_pem_b64": "",
+            "eturizem_key_pem_b64": "",
+            "sms_recipients": "${SmsRecipients}"
+          }
+        GenerateStringKey: webhook_secret
+        PasswordLength: 40
+        ExcludePunctuation: true
+
+  # -------------------------------------------------------------------------
+  # DynamoDB - replaces the in-memory future_bookings dicts and guest.db.
+  # -------------------------------------------------------------------------
+  ReservationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: apartment-reservations
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: reservationId
+          AttributeType: S
+        - AttributeName: guestKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: reservationId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: GuestNameIndex
+          KeySchema:
+            - AttributeName: guestKey
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  GuestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: apartment-guests
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: guestKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: guestKey
+          KeyType: HASH
+
+  CountersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: apartment-counters
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: name
+          AttributeType: S
+      KeySchema:
+        - AttributeName: name
+          KeyType: HASH
+
+  # -------------------------------------------------------------------------
+  # S3 - invoice PDF archive (replaces the rclone->Dropbox upload).
+  # -------------------------------------------------------------------------
+  InvoiceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'apartment-invoices-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+
+  # -------------------------------------------------------------------------
+  # Shared dependency + business-logic layer.
+  # -------------------------------------------------------------------------
+  # Dependencies are pre-vendored into layers/common/python/ by
+  # scripts/build-layer.ps1 (Linux wheels downloaded via pip --platform), so
+  # there is no BuildMethod here - sam just zips the folder as-is. No Docker.
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: apartment-common
+      Description: Third-party deps only (requests, pytz, unidecode, pycountry, zeep, lxml).
+      ContentUri: layers/common/
+      CompatibleRuntimes:
+        - python3.12
+      RetentionPolicy: Delete
+
+  # -------------------------------------------------------------------------
+  # HTTP API - the webhook receiver for Smoobu and CheckinScan.
+  # -------------------------------------------------------------------------
+  WebhookApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: live
+      Description: Receives Smoobu and CheckinScan webhooks.
+
+  # -------------------------------------------------------------------------
+  # Lambda functions
+  # -------------------------------------------------------------------------
+
+  # Smoobu webhook receiver: POST /smoobu/{secret}
+  SmoobuWebhookFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: apartment-smoobu-webhook
+      CodeUri: src/
+      Handler: handlers.smoobu_webhook.handler
+      Environment:
+        Variables:
+          PROVISIONING_FN: !Ref ProvisioningFn
+          LAUNDRY_FN: !Ref LaundryFn
+      Policies:
+        - !Ref SecretReadPolicy
+        - DynamoDBCrudPolicy: { TableName: !Ref ReservationsTable }
+        - LambdaInvokePolicy: { FunctionName: !Ref ProvisioningFn }
+        - LambdaInvokePolicy: { FunctionName: !Ref LaundryFn }
+      Events:
+        Webhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebhookApi
+            Method: POST
+            Path: /smoobu/{secret}
+
+  # CheckinScan webhook receiver: POST /checkinscan/{secret}
+  # (CheckinScan webhook support is unconfirmed - the scheduled poller below is
+  #  the reliable path. This endpoint just forces an immediate poll/process.)
+  CheckinScanWebhookFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: apartment-checkinscan-webhook
+      CodeUri: src/
+      Handler: handlers.checkinscan_webhook.handler
+      Environment:
+        Variables:
+          CHECKINSCAN_POLL_FN: !Ref CheckinScanPollFn
+      Policies:
+        - !Ref SecretReadPolicy
+        - LambdaInvokePolicy: { FunctionName: !Ref CheckinScanPollFn }
+      Events:
+        Webhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebhookApi
+            Method: POST
+            Path: /checkinscan/{secret}
+
+  # Provisioning worker: Nuki PIN + Cebelca invoice + Smoobu placeholder for
+  # arrivals within 2 days, plus expired-PIN/placeholder cleanup.
+  # Invoked async by the Smoobu webhook AND on a schedule (catch reservations
+  # booked far in advance once they enter the 2-day window).
+  ProvisioningFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: apartment-provisioning
+      CodeUri: src/
+      Handler: handlers.provisioning.handler
+      Timeout: 120
+      Policies:
+        - !Ref SecretReadPolicy
+        - !Ref SesSendPolicy
+        - DynamoDBCrudPolicy: { TableName: !Ref ReservationsTable }
+        - S3CrudPolicy: { BucketName: !Sub 'apartment-invoices-${AWS::AccountId}' }
+        - Statement:
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: '*'
+      Events:
+        EveryHour:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: 'rate(1 hour)'
+            Description: Provision PINs/invoices for upcoming arrivals; clean up expired.
+
+  # Check-in detection: activate CM on arrival day, poll Nuki logs for the
+  # keypad entry, deactivate CM once the guest is in. Berlin business hours.
+  CheckinMonitorFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: apartment-checkin-monitor
+      CodeUri: src/
+      Handler: handlers.checkin_monitor.handler
+      # Above the 60s default: verifying a CM change means action -> device
+      # sync -> settle -> read back, retried up to 3x, on top of the Smoobu
+      # sync and Nuki log/auth fetches this run already does.
+      Timeout: 120
+      Policies:
+        - !Ref SecretReadPolicy
+        - !Ref SesSendPolicy
+        - DynamoDBCrudPolicy: { TableName: !Ref ReservationsTable }
+        - Statement:
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: '*'
+      Events:
+        Every5Min:
+          Type: ScheduleV2
+          Properties:
+            # 08:00-22:00 Berlin, every 5 minutes.
+            ScheduleExpression: 'cron(0/5 8-22 * * ? *)'
+            ScheduleExpressionTimezone: Europe/Berlin
+            Description: Check-in detection via Nuki keypad logs.
+
+  # Cleaning check: at 14:00 Berlin, if it's a checkout day and the cleaner
+  # never entered, SMS the owner.
+  CleaningCheckFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: apartment-cleaning-check
+      CodeUri: src/
+      Handler: handlers.cleaning_check.handler
+      Policies:
+        - !Ref SecretReadPolicy
+        - !Ref SesSendPolicy
+        - DynamoDBCrudPolicy: { TableName: !Ref ReservationsTable }
+        - Statement:
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: '*'
+      Events:
+        At1400Berlin:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: 'cron(5 14 * * ? *)'
+            ScheduleExpressionTimezone: Europe/Berlin
+            Description: Cleaning-not-done alert at 14:05 Berlin.
+
+  # CheckinScan poller: faithful port of checkinscan_data.py main loop.
+  # get_bookings/delete_bookings -> insert_to_smoobu -> insert_to_eturizem.
+  CheckinScanPollFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: apartment-checkinscan-poll
+      CodeUri: src/
+      Handler: handlers.checkinscan_poll.handler
+      Timeout: 300
+      Policies:
+        - !Ref SecretReadPolicy
+        - DynamoDBCrudPolicy: { TableName: !Ref ReservationsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref GuestsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref CountersTable }
+      Events:
+        Every10Min:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: 'rate(10 minutes)'
+            Description: Poll CheckinScan, sync Smoobu placeholders, report to eTurizem.
+
+  # Monthly eTurizem report: runs at 00:01 Berlin on the 1st of each month.
+  # Fetches previous month's Smoobu reservations, counts nights, submits
+  # knjigaGostovMesecnoPorocilo to AJPES via SOAP.
+  EturizemMonthlyFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: apartment-eturizem-monthly
+      CodeUri: src/
+      Handler: handlers.eturizem_monthly.handler
+      Timeout: 120
+      Policies:
+        - !Ref SecretReadPolicy
+        - DynamoDBCrudPolicy: { TableName: !Ref CountersTable }
+      Events:
+        FirstOfMonth:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: 'cron(1 0 1 * ? *)'
+            ScheduleExpressionTimezone: Europe/Berlin
+            Description: Monthly eTurizem accommodation report on 1st of each month.
+
+  # Laundry pickup forecaster: recomputes the next pickup date, emails the
+  # owner when it changes, and tells the laundry service (SMS + email) only
+  # once a pickup is within a week. Invoked async by the Smoobu webhook on
+  # reservation changes, at midnight to roll the baseline forward, and at 08:00.
+  LaundryFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: apartment-laundry
+      CodeUri: src/
+      Handler: handlers.laundry.handler
+      Timeout: 120
+      Policies:
+        - !Ref SecretReadPolicy
+        - !Ref SesSendPolicy
+        - DynamoDBCrudPolicy: { TableName: !Ref CountersTable }
+        - Statement:
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: '*'
+      Events:
+        AfterMidnight:
+          Type: ScheduleV2
+          Properties:
+            # Just after midnight Berlin: once a day rolls past unbooked, the
+            # sheets weren't used, so the forecast pushes out and re-sends.
+            ScheduleExpression: 'cron(10 0 * * ? *)'
+            ScheduleExpressionTimezone: Europe/Berlin
+            Description: Recompute laundry pickup at day rollover + baseline roll-forward.
+        Morning:
+          Type: ScheduleV2
+          Properties:
+            # Nothing goes to the laundry service at night: this run sends
+            # what was held back (a pickup now within a week, the pickup-day
+            # reminder) - rules in common/laundry_notify.py.
+            ScheduleExpression: 'cron(0 8 * * ? *)'
+            ScheduleExpressionTimezone: Europe/Berlin
+            Description: Send the laundry service what was held back overnight.
+
+  # Booking.com commission invoice -> the accountant's Dropbox "received
+  # invoices" folder. Reads the owner's Gmail over IMAP (app password in the
+  # config secret). Rules in handlers/booking_invoice.py.
+  BookingInvoiceFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: apartment-booking-invoice
+      CodeUri: src/
+      Handler: handlers.booking_invoice.handler
+      Environment:
+        Variables:
+          BOOKING_INVOICE_QUERY: 'from:noreply@booking.com subject:(Booking.com Invoice) filename:pdf newer_than:45d'
+          # The last day of the schedule below: the only run that warns about a missing invoice.
+          BOOKING_INVOICE_WARN_DAY: '7'
+      Policies:
+        - !Ref SecretReadPolicy
+        - !Ref SesSendPolicy
+      Events:
+        FourthToSeventh:
+          Type: ScheduleV2
+          Properties:
+            # The mail comes around the 3rd. The 4th files it; the 5th-7th are the
+            # retry and do nothing once it is filed (owner, 2026-12-03).
+            ScheduleExpression: 'cron(0 12 4-7 * ? *)'
+            ScheduleExpressionTimezone: Europe/Berlin
+            Description: Copy new Booking.com invoices from Gmail to the accountant's Dropbox.
+
+  # -------------------------------------------------------------------------
+  # Managed policy: read the one config secret. Reused by every function.
+  # -------------------------------------------------------------------------
+  SecretReadPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Read the apartment config secret.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+            Resource: !Ref ConfigSecret
+
+  # Send alert emails via SES. Attached to every function that emails the owner
+  # (laundry, cleaning, check-in, provisioning).
+  SesSendPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Send alert emails via SES.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ses:SendEmail
+            Resource: !Sub 'arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/*'
+
+# ---------------------------------------------------------------------------
+# Helper so SecretStringTemplate gets a comma-joined recipients string.
+# ---------------------------------------------------------------------------
+Mappings: {}
+
+Outputs:
+  SmoobuWebhookBaseUrl:
+    Description: >
+      Base for the Smoobu webhook. Append /{webhook_secret} - run
+      scripts/show-webhook-urls.ps1 to print the full URL to paste into Smoobu.
+    Value: !Sub 'https://${WebhookApi}.execute-api.${AWS::Region}.amazonaws.com/live/smoobu'
+  CheckinScanWebhookBaseUrl:
+    Description: Base for the optional CheckinScan webhook.
+    Value: !Sub 'https://${WebhookApi}.execute-api.${AWS::Region}.amazonaws.com/live/checkinscan'
+  ConfigSecretArn:
+    Description: ARN of the config secret (add eTurizem certs here post-deploy).
+    Value: !Ref ConfigSecret
+  InvoiceBucketName:
+    Description: S3 bucket holding the invoice PDFs.
+    Value: !Ref InvoiceBucket

@@ -1,0 +1,32 @@
+*.db
+*.sqlite3
+*.sqlite
+*.log
+*.tar
+
+# --- Private keys / certs (NEVER commit) ---
+*.p12
+*.pem
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+
+# --- AWS SAM (aws-serverless/) ---
+# samconfig.toml holds plaintext API tokens in parameter_overrides - NEVER commit.
+aws-serverless/samconfig.toml
+.aws-sam/
+aws-serverless/out.json
+# 40MB of vendored third-party deps - rebuilt from requirements.txt, keep out of git.
+aws-serverless/layers/common/python/
+
+# --- Stray local secret dumps (from ad-hoc scripts) ---
+secret*.json
+sec_tmp.json
+
+# --- Pre-serverless originals (kept on disk, never published) ---
+# The Lightsail-era scripts that aws-serverless/ replaced. They carry live
+# plaintext tokens (Smoobu/Cebelca/Nuki/SMS in smoobu_data_new.py, the Dropbox
+# OAuth token in rclone.conf, the SIGEN-CA p12 password in get_cert.py), so
+# they stay out of git entirely rather than being sanitised.
+legacy/

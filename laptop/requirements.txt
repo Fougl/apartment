@@ -1,0 +1,7 @@
+# The laptop robot's Python env (pyenv virtualenv "apartment"). Chrome itself is the
+# installed Google Chrome (channel="chrome"), so no `playwright install` is needed.
+playwright==1.65.0
+pypdf==7.1.0
+boto3==1.43.7
+requests==2.34.2
+pytz==2024.2

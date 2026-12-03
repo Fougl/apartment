@@ -1,0 +1,30 @@
+#!/bin/sh
+# Refuse to push any history that carries the eTurizem mTLS key material.
+#
+# master's early commits still contain cert.pem / key.pem / "sigen-ca fiz.p12".
+# The public mirror is therefore published as a parentless squashed commit on
+# the `public` branch (see scripts/publish-mirror.ps1), never as master. This
+# hook makes the difference structural rather than a rule someone has to
+# remember: any ref whose history ever touched those paths is rejected.
+#
+# Enable in a fresh clone with:  git config core.hooksPath .githooks
+
+while read -r _local_ref local_oid _remote_ref _remote_oid; do
+    # All-zero oid means the ref is being deleted - nothing to inspect.
+    case "$local_oid" in
+        *[!0]*) ;;
+        *) continue ;;
+    esac
+
+    offender=$(git rev-list --max-count=1 "$local_oid" -- '*.pem' '*.p12' 2>/dev/null)
+    if [ -n "$offender" ]; then
+        echo "pre-push: REFUSED - $local_oid carries private key material." >&2
+        echo "  first offending commit: $offender" >&2
+        git show --stat --oneline "$offender" -- '*.pem' '*.p12' | head -10 >&2
+        echo "" >&2
+        echo "  To publish, refresh the squashed mirror instead:" >&2
+        echo "    pwsh scripts/publish-mirror.ps1" >&2
+        exit 1
+    fi
+done
+exit 0
